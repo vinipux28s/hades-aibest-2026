@@ -6,14 +6,17 @@ using api.Data.Seeding;
 using api.Data.Entities;
 using api.Options;
 using api.Services.Auth;
+using api.Services.EventImages;
+using api.Services.Notifications;
 using dotenv.net;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
-using Microsoft.Extensions.Caching.Hybrid;
 using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Caching.Hybrid;
 using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.Tokens;
+using StackExchange.Redis;
 
 DotEnv.Load(options: new DotEnvOptions(probeForEnv: true, probeLevelsToSearch: 4));
 
@@ -33,11 +36,23 @@ builder.Services.Configure<ForwardedHeadersOptions>(options =>
 });
 builder.Services.AddDbContext<SchoolEventsDbContext>(options =>
 {
-    options.UseNpgsql(builder.Configuration.GetConnectionString("DefaultConnection"));
+    options.UseNpgsql(
+        builder.Configuration.GetConnectionString("DefaultConnection"),
+        npgsql => npgsql.MigrationsAssembly(typeof(Program).Assembly.GetName().Name));
     options.ConfigureWarnings(w =>
         w.Ignore(Microsoft.EntityFrameworkCore.Diagnostics.RelationalEventId.PendingModelChangesWarning));
 });
 var redisConnectionString = builder.Configuration["Redis:ConnectionString"];
+builder.Services.AddSingleton<IConnectionMultiplexer>(_ =>
+{
+    if (string.IsNullOrWhiteSpace(redisConnectionString))
+    {
+        throw new InvalidOperationException("Redis:ConnectionString must be configured for realtime notifications.");
+    }
+
+    return ConnectionMultiplexer.Connect(redisConnectionString);
+});
+
 if (string.IsNullOrWhiteSpace(redisConnectionString))
 {
     builder.Services.AddDistributedMemoryCache();
@@ -70,14 +85,22 @@ builder.Services
     .Validate(ExternalAuthOptionsValidation.IsValid, ExternalAuthOptionsValidation.Message)
     .ValidateOnStart();
 builder.Services
+    .AddOptions<SmtpOptions>()
+    .Bind(builder.Configuration.GetSection(SmtpOptions.SectionName));
+builder.Services
     .AddOptions<SuperAdminSeedOptions>()
     .Bind(builder.Configuration.GetSection(SuperAdminSeedOptions.SectionName))
     .ValidateDataAnnotations()
     .ValidateOnStart();
+builder.Services
+    .AddOptions<CloudinaryOptions>()
+    .Bind(builder.Configuration.GetSection(CloudinaryOptions.SectionName));
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddScoped<IPasswordHasher<User>, PasswordHasher<User>>();
 builder.Services.AddScoped<ITokenService, JwtTokenService>();
 builder.Services.AddScoped<IAuthService, AuthService>();
+builder.Services.AddScoped<INotificationOutbox, NotificationOutbox>();
+builder.Services.AddSingleton<IEventImageStorage, CloudinaryEventImageStorage>();
 builder.Services.AddSingleton<IUserRoleCache, UserRoleCache>();
 builder.Services.AddScoped<SuperAdminSeedInitializer>();
 builder.Services.AddHttpClient(AuthHttpClientNames.Google);
@@ -158,6 +181,20 @@ internal sealed class ConfigureJwtBearerOptions(IOptions<JwtOptions> jwtOptions)
             NameClaimType = JwtRegisteredClaimNames.Name,
             RoleClaimType = ClaimTypes.Role,
             ClockSkew = TimeSpan.FromMinutes(1)
+        };
+        options.Events = new JwtBearerEvents
+        {
+            OnMessageReceived = context =>
+            {
+                var accessToken = context.Request.Query["access_token"];
+                if (!string.IsNullOrWhiteSpace(accessToken)
+                    && context.HttpContext.Request.Path.StartsWithSegments("/api/notifications/stream"))
+                {
+                    context.Token = accessToken;
+                }
+
+                return Task.CompletedTask;
+            }
         };
     }
 }

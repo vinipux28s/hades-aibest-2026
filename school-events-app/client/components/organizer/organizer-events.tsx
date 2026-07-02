@@ -2,44 +2,38 @@
 
 import { useEffect, useMemo, useState } from "react"
 import { toast } from "sonner"
-import { CalendarClock, CalendarPlus, Eye, MapPin, Pencil, Send, Users, XCircle } from "lucide-react"
+import { CalendarClock, CalendarPlus, ChevronRight, MapPin, Pencil, Send, Users, XCircle } from "lucide-react"
 import {
   ApiError,
   confirmedCount,
   useStore,
+  waitlistCount,
   waitlistFor,
 } from "@/lib/store"
 import type { SchoolEvent } from "@/lib/types"
 import { Button } from "@/components/ui/button"
-import { Card, CardContent, CardFooter, CardHeader } from "@/components/ui/card"
+import { Card, CardContent, CardHeader } from "@/components/ui/card"
+import { EventImage } from "@/components/events/event-image"
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty"
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@/components/ui/table"
 import { EventStatusBadge } from "@/components/status-badge"
 import { formatDateRange } from "@/lib/format"
 import { isUrl } from "@/lib/url"
-import { CapacityMeter } from "@/components/student/student-catalog"
 import { EventFormDialog } from "@/components/organizer/event-form-dialog"
-import { EventRegistrationsDialog } from "@/components/organizer/event-registrations-dialog"
 import { OrganizerEventDetail } from "@/components/organizer/organizer-event-detail"
 import { StudentPreviewDialog } from "@/components/organizer/student-preview-dialog"
 import { ConfirmDialog } from "@/components/confirm-dialog"
+import { cn } from "@/lib/utils"
 
 export function OrganizerEvents() {
   const { state, currentUser, publishEvent, cancelEvent, loadOrganizerCollections, route, navigate } = useStore()
   const [creating, setCreating] = useState(false)
   const [editing, setEditing] = useState<SchoolEvent | null>(null)
-  const [viewingRegs, setViewingRegs] = useState<SchoolEvent | null>(null)
   const [previewing, setPreviewing] = useState<SchoolEvent | null>(null)
+  const [publishing, setPublishing] = useState<SchoolEvent | null>(null)
   const [cancelling, setCancelling] = useState<SchoolEvent | null>(null)
   const [selectedEventId, setSelectedEventId] = useState("")
+  const [isPreviewOpen, setIsPreviewOpen] = useState(true)
+  const [isWideLayout, setIsWideLayout] = useState(false)
   const [actionId, setActionId] = useState("")
   const routeEventId = useMemo(() => getRouteEventId(route), [route])
 
@@ -53,12 +47,21 @@ export function OrganizerEvents() {
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
   }, [state.events, currentUser])
   const selectedEvent = myEvents.find((event) => event.id === selectedEventId) ?? myEvents[0] ?? null
+  const showPreviewPane = Boolean(selectedEvent) && isPreviewOpen && isWideLayout
 
   useEffect(() => {
     if (routeEventId) {
       setSelectedEventId(routeEventId)
+      setIsPreviewOpen(true)
     }
   }, [routeEventId])
+
+  useEffect(() => {
+    const syncLayout = () => setIsWideLayout(window.innerWidth >= 1280)
+    syncLayout()
+    window.addEventListener("resize", syncLayout)
+    return () => window.removeEventListener("resize", syncLayout)
+  }, [])
 
   useEffect(() => {
     if (!selectedEvent) return
@@ -93,12 +96,12 @@ export function OrganizerEvents() {
     setActionId(event.id)
     try {
       await publishEvent(event.id)
-      toast.success(`"${event.title}" is now published.`)
     } catch (err) {
       if (err instanceof ApiError) toast.error(`${err.status} - ${err.message}`)
       else toast.error("Could not publish.")
     } finally {
       setActionId("")
+      setPublishing(null)
     }
   }
 
@@ -116,17 +119,15 @@ export function OrganizerEvents() {
     }
   }
 
-  const handleViewRegistrations = async (event: SchoolEvent) => {
-    setActionId(event.id)
-    try {
-      await loadOrganizerCollections(event.id)
-      setViewingRegs(event)
-    } catch (err) {
-      if (err instanceof ApiError) toast.error(`${err.status} - ${err.message}`)
-      else toast.error("Could not load registrations.")
-    } finally {
-      setActionId("")
+  const openEvent = (eventId: string) => {
+    setSelectedEventId(eventId)
+    if (!isWideLayout) {
+      navigate(`/dashboard/manage/event?id=${eventId}`)
+      return
     }
+
+    setIsPreviewOpen(true)
+    navigate(`/dashboard/manage?event=${eventId}`)
   }
 
   return (
@@ -155,122 +156,102 @@ export function OrganizerEvents() {
           </EmptyHeader>
         </Empty>
       ) : (
-        <div className="grid gap-6 xl:grid-cols-[minmax(0,1.15fr)_minmax(24rem,0.85fr)]">
-          <div className="grid gap-4 lg:grid-cols-2">
+        <div
+          className={cn(
+            "grid gap-6 xl:items-start",
+            showPreviewPane && "xl:grid-cols-[minmax(0,1.35fr)_minmax(22rem,0.9fr)]",
+          )}
+        >
+          <div
+            className={cn(
+              "grid w-full content-start items-start gap-4",
+              showPreviewPane
+                ? "grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-3"
+                : "grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4",
+            )}
+          >
             {myEvents.map((event) => {
               const confirmed = confirmedCount(state, event.id)
-              const waitCount = waitlistFor(state, event.id).length || event.waitlistCount
-              const isDraft = event.status === "DRAFT"
-              const isCancelled = event.status === "CANCELLED"
+              const waitCount = waitlistCount(state, event.id)
               return (
                 <Card
                   key={event.id}
-                  className={`flex cursor-pointer flex-col transition-colors hover:border-primary/40 ${selectedEvent?.id === event.id ? "ring-2 ring-primary/30" : ""}`}
-                  onClick={() => navigate(`/dashboard/manage?event=${event.id}`)}
+                  className={cn(
+                    "flex h-full cursor-pointer self-start overflow-hidden rounded-2xl border border-border/70 bg-card pt-0 pb-0 shadow-sm transition-[border-color,box-shadow,transform] hover:border-primary/40 hover:shadow-md",
+                    selectedEvent?.id === event.id && "ring-2 ring-primary/30",
+                    "max-h-[110px] sm:max-h-none sm:pb-4",
+                  )}
+                  onClick={() => openEvent(event.id)}
                 >
-                  <CardHeader>
-                    <div className="flex items-start justify-between gap-2">
-                      <h3 className="font-semibold leading-snug text-pretty">{event.title}</h3>
-                      <EventStatusBadge status={event.status} />
+                  <div className="flex h-full w-full items-stretch sm:hidden">
+                    <div className="m-2 w-16 shrink-0 overflow-hidden rounded-xl border border-border/60 bg-muted/30">
+                      <EventImage src={event.images[0]?.url} alt={event.title} className="h-16 w-16" />
                     </div>
-                    <div className="flex flex-col gap-1 text-xs text-muted-foreground">
-                      <span className="flex items-center gap-1.5 font-mono">
-                        <CalendarClock className="size-3.5" />
-                        {formatDateRange(event.startsAt, event.endsAt)}
-                      </span>
-                      <span className="flex items-center gap-1.5">
-                        <MapPin className="size-3.5" />
-                        {isUrl(event.location) ? "Online event" : event.location || "Location TBD"}
-                      </span>
-                    </div>
-                  </CardHeader>
-
-                  <CardContent className="flex flex-1 items-center gap-4 text-sm">
-                    <span className="flex items-center gap-1.5">
-                      <Users className="size-4 text-muted-foreground" />
-                      <span className="font-mono">
-                        {confirmed}/{event.capacity}
-                      </span>
-                      <span className="text-muted-foreground">confirmed</span>
-                    </span>
-                    {waitCount > 0 && (
-                      <span className="font-mono text-xs text-muted-foreground">
-                        {waitCount} waitlisted
-                      </span>
-                    )}
-                  </CardContent>
-
-                  <CardFooter className="flex flex-wrap gap-2">
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        void handleViewRegistrations(event)
-                      }}
-                      disabled={isDraft || actionId === event.id}
-                    >
-                      <Users data-icon="inline-start" />
-                      {actionId === event.id ? "Loading..." : "Registrations"}
-                    </Button>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        setPreviewing(event)
-                      }}
-                    >
-                      <Eye data-icon="inline-start" />
-                      Preview
-                    </Button>
-                    {isDraft && (
-                      <>
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            navigate(`/events/new?event=${event.id}`)
-                          }}
-                        >
-                          <Pencil data-icon="inline-start" />
-                          Edit
-                        </Button>
-                        <Button
-                          size="sm"
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            void handlePublish(event)
-                          }}
-                          disabled={actionId === event.id}
-                        >
-                          <Send data-icon="inline-start" />
-                          {actionId === event.id ? "Publishing..." : "Publish"}
-                        </Button>
-                      </>
-                    )}
-                    {!isDraft && !isCancelled && (
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          setCancelling(event)
-                        }}
-                      >
-                        <XCircle data-icon="inline-start" />
-                        Cancel event
+                    <div className="flex min-w-0 flex-1 items-center gap-3 py-2 pr-3">
+                      <div className="min-w-0 flex-1">
+                        <h3 className="truncate pr-2 text-sm font-semibold leading-tight">{event.title}</h3>
+                        <p className="truncate font-mono text-[0.68rem] text-muted-foreground">
+                          {formatDateRange(event.startsAt, event.endsAt)}
+                        </p>
+                        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1">
+                          <EventStatusBadge status={event.status} />
+                          <span className="text-xs text-muted-foreground">
+                            {confirmed}/{event.capacity} seats
+                          </span>
+                        </div>
+                      </div>
+                      <Button variant="ghost" size="icon-sm" className="rounded-full border border-border/60 bg-background/80">
+                        <ChevronRight className="size-4" />
+                        <span className="sr-only">Open event</span>
                       </Button>
-                    )}
-                  </CardFooter>
+                    </div>
+                  </div>
+
+                  <div className="hidden h-full sm:flex sm:flex-col">
+                    <EventImage src={event.images[0]?.url} alt={event.title} className="aspect-[16/10] w-full" />
+                    <CardHeader className="flex flex-1 flex-col justify-between gap-3">
+                      <div className="flex flex-wrap items-start gap-2.5">
+                        <h3 className="min-w-0 flex-1 break-words font-semibold leading-snug text-pretty">{event.title}</h3>
+                        <div className="flex shrink-0 flex-wrap items-center gap-2">
+                          <EventStatusBadge status={event.status} />
+                        </div>
+                      </div>
+                      <div className="flex flex-col gap-1 text-xs text-muted-foreground">
+                        <span className="flex flex-wrap items-center gap-1.5 font-mono whitespace-normal break-words">
+                          <CalendarClock className="size-3.5 shrink-0" />
+                          {formatDateRange(event.startsAt, event.endsAt)}
+                        </span>
+                        <span className="flex flex-wrap items-center gap-1.5 whitespace-normal break-words">
+                          <MapPin className="size-3.5 shrink-0" />
+                          {isUrl(event.location) ? "Online event" : event.location || "Location TBD"}
+                        </span>
+                      </div>
+                    </CardHeader>
+
+                    <CardContent className="flex flex-1 flex-col justify-end gap-3 py-3 text-sm">
+                      <div className="flex flex-wrap items-center gap-3">
+                        <span className="flex flex-wrap items-center gap-1.5 whitespace-normal break-words">
+                          <Users className="size-4 text-muted-foreground" />
+                          <span className="font-mono">
+                            {confirmed}/{event.capacity}
+                          </span>
+                          <span className="text-muted-foreground">confirmed</span>
+                        </span>
+                        {waitCount > 0 && (
+                          <span className="font-mono text-xs text-muted-foreground">
+                            {waitCount} waitlisted
+                          </span>
+                        )}
+                      </div>
+                    </CardContent>
+                  </div>
                 </Card>
               )
             })}
           </div>
 
-          {selectedEvent && (
-            <div className="xl:sticky xl:top-24 xl:self-start">
+          {showPreviewPane && selectedEvent && (
+            <div className="hidden xl:sticky xl:top-24 xl:block xl:self-start">
               <OrganizerEventDetail
                 event={selectedEvent}
                 confirmed={state.registrations.filter(
@@ -278,6 +259,40 @@ export function OrganizerEvents() {
                 )}
                 waitlist={waitlistFor(state, selectedEvent.id)}
                 onOpenDedicatedPage={() => navigate(`/dashboard/manage/event?id=${selectedEvent.id}`)}
+                onOpenStudentPreview={() => setPreviewing(selectedEvent)}
+                onClose={() => setIsPreviewOpen(false)}
+                actionSlot={
+                  <>
+                    {selectedEvent.status !== "CANCELLED" && (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() => navigate(`/events/new?event=${selectedEvent.id}`)}
+                      >
+                        <Pencil data-icon="inline-start" />
+                        Edit
+                      </Button>
+                    )}
+                    {selectedEvent.status === "DRAFT" && (
+                      <>
+                        <Button
+                          size="sm"
+                          onClick={() => setPublishing(selectedEvent)}
+                          disabled={actionId === selectedEvent.id}
+                        >
+                          <Send data-icon="inline-start" />
+                          {actionId === selectedEvent.id ? "Publishing..." : "Publish"}
+                        </Button>
+                      </>
+                    )}
+                    {selectedEvent.status !== "DRAFT" && selectedEvent.status !== "CANCELLED" && (
+                      <Button variant="outline" size="sm" onClick={() => setCancelling(selectedEvent)}>
+                        <XCircle data-icon="inline-start" />
+                        Cancel event
+                      </Button>
+                    )}
+                  </>
+                }
               />
             </div>
           )}
@@ -300,18 +315,21 @@ export function OrganizerEvents() {
           event={editing}
         />
       )}
-      {viewingRegs && (
-        <EventRegistrationsDialog
-          open={Boolean(viewingRegs)}
-          onOpenChange={(o) => !o && setViewingRegs(null)}
-          event={viewingRegs}
-        />
-      )}
       {previewing && (
         <StudentPreviewDialog
           open={Boolean(previewing)}
           onOpenChange={(o) => !o && setPreviewing(null)}
           event={previewing}
+        />
+      )}
+      {publishing && (
+        <ConfirmDialog
+          open={Boolean(publishing)}
+          onOpenChange={(o) => !o && setPublishing(null)}
+          title={`Publish "${publishing.title}"?`}
+          description="Publishing makes this event visible to students and opens registration immediately."
+          confirmLabel={actionId === publishing.id ? "Publishing..." : "Publish event"}
+          onConfirm={() => void handlePublish(publishing)}
         />
       )}
       {cancelling && (
