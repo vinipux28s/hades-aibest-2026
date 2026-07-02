@@ -4,7 +4,6 @@ import { useState } from "react"
 import { toast } from "sonner"
 import {
   Bell,
-  CalendarDays,
   GraduationCap,
   LayoutGrid,
   LogOut,
@@ -17,12 +16,14 @@ import {
   X,
 } from "lucide-react"
 import { useStore } from "@/lib/store"
+import { BrandLogo } from "@/components/brand-logo"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
 import { cn } from "@/lib/utils"
 import { StudentCatalog } from "@/components/student/student-catalog"
 import { StudentEventPage } from "@/components/student/student-event-page"
 import { MyRegistrations } from "@/components/student/my-registrations"
+import { StudentTicketPage } from "@/components/student/student-ticket-page"
 import { OrganizerEvents } from "@/components/organizer/organizer-events"
 import { OrganizerEventPage } from "@/components/organizer/organizer-event-page"
 import { ActivityCenter } from "@/components/notifications/activity-center"
@@ -71,14 +72,8 @@ export function AppShell() {
     <div className="min-h-screen bg-background">
       <div className="mx-auto flex min-h-screen w-full max-w-[1680px] flex-col lg:flex-row">
         <aside className="hidden lg:sticky lg:top-0 lg:flex lg:h-screen lg:w-72 lg:flex-col lg:border-r lg:bg-card/70 lg:backdrop-blur">
-          <div className="flex items-center gap-3 px-6 py-6">
-            <div className="flex size-10 items-center justify-center rounded-xl bg-primary text-primary-foreground">
-              <CalendarDays className="size-5" />
-            </div>
-            <div className="min-w-0">
-              <p className="text-base font-semibold tracking-tight">Hades</p>
-              <p className="text-xs uppercase tracking-[0.18em] text-muted-foreground">Notification Center</p>
-            </div>
+          <div className="px-6 py-6">
+            <BrandLogo subtitle="Notification Center" priority />
           </div>
 
           <div className="px-4">
@@ -226,7 +221,8 @@ export function AppShell() {
           <main className="flex-1 px-4 py-5 sm:px-6 md:px-8 lg:px-10 lg:py-8">
             <div className="mx-auto w-full max-w-[1320px]">
               {view === "events" && (route.startsWith("/dashboard/browse/event") ? <StudentEventPage /> : <StudentCatalog />)}
-              {view === "registrations" && <MyRegistrations />}
+              {view === "registrations" &&
+                (route.startsWith("/dashboard/registrations/ticket") ? <StudentTicketPage /> : <MyRegistrations />)}
               {view === "manage" &&
                 (route.startsWith("/dashboard/manage/event") ? <OrganizerEventPage /> : <OrganizerEvents />)}
               {view === "activity" &&
@@ -248,15 +244,7 @@ export function AppShell() {
         >
           <div className="flex h-full flex-col">
             <div className="flex items-center justify-between border-b px-5 py-4">
-              <div className="flex items-center gap-3">
-                <div className="flex size-9 items-center justify-center rounded-xl bg-primary text-primary-foreground">
-                  <CalendarDays className="size-4" />
-                </div>
-                <div>
-                  <p className="text-sm font-semibold tracking-tight">Hades</p>
-                  <p className="text-xs uppercase tracking-[0.16em] text-muted-foreground">Dashboard</p>
-                </div>
-              </div>
+              <BrandLogo subtitle="Dashboard" markClassName="size-9 rounded-xl" imageClassName="h-6 w-6" />
               <Button variant="ghost" size="icon" onClick={() => setMobileNavOpen(false)}>
                 <X className="size-4" />
                 <span className="sr-only">Close navigation</span>

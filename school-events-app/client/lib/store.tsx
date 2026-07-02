@@ -18,6 +18,7 @@ import {
   buildNotificationStreamUrl,
   cancelEvent as cancelEventRequest,
   cancelRegistration as cancelRegistrationRequest,
+  checkInEventRegistration as checkInEventRegistrationRequest,
   fetchEvent,
   fetchEvents,
   fetchMyRegistrations,
@@ -25,15 +26,18 @@ import {
   fetchNotificationPreferences,
   fetchOrganizerRegistrations,
   fetchOrganizerWaitlist,
+  fetchRegistrationTicket as fetchRegistrationTicketRequest,
   normalizeEvent,
   publishEvent as publishEventRequest,
   registerForEvent as registerForEventRequest,
   markAllNotificationsRead as markAllNotificationsReadRequest,
   saveNotificationPreferences,
+  startEventCheckIn as startEventCheckInRequest,
   updateProfile as updateProfileRequest,
   updateAdminUserRole,
   upsertEvent,
   userFromAuth,
+  verifyEventTicket as verifyEventTicketRequest,
 } from "@/lib/api"
 import { toast } from "sonner"
 import {
@@ -47,10 +51,12 @@ import {
   persistAuth,
   readStoredAuth,
 } from "@/lib/auth"
-import { apiBaseUrl } from "@/lib/runtime"
+import { apiBaseUrl, isTauriRuntime } from "@/lib/runtime"
 import type {
   AuthResponse,
   AuthState,
+  CheckInResult,
+  EventApiResponse,
   DBState,
   EventFilters,
   EventInput,
@@ -58,6 +64,7 @@ import type {
   NotificationMessage,
   NotificationPreferences,
   Registration,
+  RegistrationTicket,
   SchoolEvent,
   User,
 } from "@/lib/types"
@@ -104,8 +111,12 @@ interface StoreContextValue {
   updateEvent: (id: string, input: EventInput) => Promise<SchoolEvent>
   publishEvent: (id: string) => Promise<void>
   cancelEvent: (id: string) => Promise<void>
+  startCheckIn: (eventId: string) => Promise<SchoolEvent>
+  checkInRegistration: (eventId: string, registrationId: string) => Promise<Registration>
+  verifyTicket: (eventId: string, payload: string) => Promise<Registration>
   registerForEvent: (eventId: string) => Promise<Registration>
   cancelRegistration: (registrationId: string) => Promise<void>
+  fetchRegistrationTicket: (registrationId: string) => Promise<RegistrationTicket>
   resetData: () => Promise<void>
   markNotificationRead: (id: string) => Promise<void>
   markAllNotificationsRead: () => Promise<void>
@@ -130,7 +141,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   const navigate = useCallback((nextRoute: string) => {
     const normalizedRoute = normalizeAppRoute(nextRoute)
-    if (typeof window !== "undefined" && `${window.location.pathname}${window.location.search}` !== normalizedRoute) {
+    if (typeof window !== "undefined" && getCurrentRoute() !== normalizedRoute) {
       window.history.pushState({}, "", normalizedRoute)
     }
     startTransition(() => setRoute(normalizedRoute || "/"))
@@ -197,6 +208,51 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         ...current.registrations.filter((registration) => registration.eventId !== eventId),
         ...incoming,
       ],
+    }))
+  }, [])
+
+  const applyCheckInResult = useCallback((result: CheckInResult) => {
+    setState((current) => {
+      const hasRegistration = current.registrations.some((registration) => registration.id === result.registration.id)
+      return {
+        ...current,
+        users: mergeUsersFromRegistrations(current.users, [result.registration]),
+        registrations: hasRegistration
+          ? current.registrations.map((registration) =>
+              registration.id === result.registration.id ? { ...registration, ...result.registration } : registration,
+            )
+          : [...current.registrations, result.registration],
+        events: current.events.map((event) =>
+          event.id === result.eventId
+            ? {
+                ...event,
+                confirmedCount: result.confirmedCount,
+                attendedCount: result.attendedCount,
+                waitlistCount: result.waitlistCount,
+              }
+            : event,
+        ),
+      }
+    })
+  }, [])
+
+  const applyRegistrationTicket = useCallback((ticket: RegistrationTicket) => {
+    setState((current) => ({
+      ...current,
+      registrations: current.registrations.map((registration) =>
+        registration.id === ticket.registrationId ? { ...registration, status: ticket.status } : registration,
+      ),
+      events: current.events.map((event) =>
+        event.id === ticket.eventId
+          ? {
+              ...event,
+              confirmedCount: ticket.confirmedCount,
+              attendedCount: ticket.attendedCount,
+              waitlistCount: ticket.waitlistCount,
+              isCheckInOpen: ticket.isCheckInOpen,
+            }
+          : event,
+      ),
     }))
   }, [])
 
@@ -295,8 +351,22 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     [applyAuthenticatedState, navigate],
   )
 
+  const consumeAuthCallbackUrl = useCallback(
+    (callbackUrl: string) => {
+      const nextAuth = authStateFromCallbackUrl(callbackUrl)
+      if (!nextAuth) {
+        return false
+      }
+
+      applyAuthenticatedState(nextAuth)
+      navigate(resolvePostAuthRoute(nextAuth.user?.role))
+      return true
+    },
+    [applyAuthenticatedState, navigate],
+  )
+
   useEffect(() => {
-    setRoute(normalizeAppRoute(`${window.location.pathname}${window.location.search}`))
+    setRoute(getCurrentRoute())
     const stored = readStoredAuth()
     setAuth(stored)
     const storedUser = userFromAuth(stored)
@@ -305,7 +375,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       users: storedUser ? upsertUser(current.users, storedUser) : current.users,
     }))
 
-    const onPopState = () => setRoute(normalizeAppRoute(`${window.location.pathname}${window.location.search}`))
+    const onPopState = () => setRoute(getCurrentRoute())
     window.addEventListener("popstate", onPopState)
     setReady(true)
     return () => window.removeEventListener("popstate", onPopState)
@@ -314,20 +384,39 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (!ready) return
     if (!route.startsWith("/callback")) return
-    const params = new URLSearchParams(window.location.search)
-    const token = params.get("token")
-    const refreshToken = params.get("refreshToken")
-    if (!token || !refreshToken) return
-    const nextAuth = {
-      token,
-      refreshToken,
-      expiresAtUtc: decodeJwtExpiresAt(token),
-      user: decodeJwtUser(token),
+    consumeAuthCallbackUrl(window.location.href)
+  }, [consumeAuthCallbackUrl, ready, route])
+
+  useEffect(() => {
+    if (!ready || !isTauriRuntime()) return
+
+    let disposed = false
+    let unlisten: (() => void) | null = null
+
+    const bindDeepLinks = async () => {
+      try {
+        const { getCurrent, onOpenUrl } = await import("@tauri-apps/plugin-deep-link")
+
+        const currentUrls = await getCurrent()
+        if (!disposed) {
+          currentUrls?.some((url) => consumeAuthCallbackUrl(url))
+        }
+
+        unlisten = await onOpenUrl((urls) => {
+          urls.some((url) => consumeAuthCallbackUrl(url))
+        })
+      } catch (error) {
+        console.error("Failed to bind desktop deep links.", error)
+      }
     }
-    persistAuth(nextAuth)
-    setAuth(nextAuth)
-    navigate(resolvePostAuthRoute(nextAuth.user?.role))
-  }, [navigate, ready, route])
+
+    void bindDeepLinks()
+
+    return () => {
+      disposed = true
+      unlisten?.()
+    }
+  }, [consumeAuthCallbackUrl, ready])
 
   useEffect(() => {
     if (!ready || !auth.token || !auth.refreshToken || !auth.expiresAtUtc) return
@@ -638,6 +727,42 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     [auth, state.events, withSessionHandling],
   )
 
+  const startCheckIn = useCallback(
+    async (eventId: string) => {
+      return withSessionHandling(async () => {
+        const updated = await startEventCheckInRequest(auth, eventId)
+        setState((current) => ({
+          ...current,
+          events: current.events.map((event) => (event.id === updated.id ? updated : event)),
+        }))
+        return updated
+      })
+    },
+    [auth, withSessionHandling],
+  )
+
+  const checkInRegistration = useCallback(
+    async (eventId: string, registrationId: string) => {
+      return withSessionHandling(async () => {
+        const result = await checkInEventRegistrationRequest(auth, eventId, registrationId)
+        applyCheckInResult(result)
+        return result.registration
+      })
+    },
+    [applyCheckInResult, auth, withSessionHandling],
+  )
+
+  const verifyTicket = useCallback(
+    async (eventId: string, payload: string) => {
+      return withSessionHandling(async () => {
+        const result = await verifyEventTicketRequest(auth, eventId, payload)
+        applyCheckInResult(result)
+        return result.registration
+      })
+    },
+    [applyCheckInResult, auth, withSessionHandling],
+  )
+
   const registerForEvent = useCallback(
     async (eventId: string) => {
       return withSessionHandling(async () => {
@@ -673,6 +798,17 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       })
     },
     [auth, mergeRegistrations, refreshEvents, withSessionHandling],
+  )
+
+  const fetchRegistrationTicket = useCallback(
+    async (registrationId: string) => {
+      return withSessionHandling(async () => {
+        const ticket = await fetchRegistrationTicketRequest(auth, registrationId)
+        applyRegistrationTicket(ticket)
+        return ticket
+      })
+    },
+    [applyRegistrationTicket, auth, withSessionHandling],
   )
 
   const resetData = useCallback(async () => {
@@ -713,8 +849,12 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     updateEvent,
     publishEvent,
     cancelEvent,
+    startCheckIn,
+    checkInRegistration,
+    verifyTicket,
     registerForEvent,
     cancelRegistration,
+    fetchRegistrationTicket,
     resetData,
   }
 
@@ -840,17 +980,14 @@ function useNotificationStream({
         const shouldMergeRegistration =
           notification.type === "RegistrationConfirmed" ||
           notification.type === "RegistrationWaitlisted" ||
+          notification.type === "RegistrationAttended" ||
+          notification.type === "RegistrationDemotedToWaitlist" ||
           notification.type === "WaitlistPromoted" ||
           notification.type === "WaitlistPositionChanged"
 
         if (shouldMergeRegistration && incomingBookingId && incomingEventId && auth.user) {
           const statusRaw = payload.status ?? (payload.data && payload.data.status)
-          const mappedStatus =
-            statusRaw === 1 || statusRaw === "1" || statusRaw === "CONFIRMED" || statusRaw === "Confirmed"
-              ? "CONFIRMED"
-              : statusRaw === 2 || statusRaw === "2" || statusRaw === "WAITLISTED" || statusRaw === "Waitlisted"
-                ? "WAITLISTED"
-                : "CONFIRMED"
+          const mappedStatus = mapRegistrationStatusFromNotification(statusRaw, notification.type)
 
           const registration: Registration = {
             id: incomingBookingId,
@@ -929,6 +1066,7 @@ function useNotificationStream({
         const payload = JSON.parse((event as MessageEvent<string>).data) as {
           eventId: string
           confirmedCount?: number
+          attendedCount?: number
           waitlistCount?: number
         }
         if (!payload || !payload.eventId) return
@@ -947,6 +1085,10 @@ function useNotificationStream({
                 typeof payload.confirmedCount === "number"
                   ? payload.confirmedCount
                   : existingEvent.confirmedCount,
+              attendedCount:
+                typeof payload.attendedCount === "number"
+                  ? payload.attendedCount
+                  : existingEvent.attendedCount,
               waitlistCount:
                 typeof payload.waitlistCount === "number"
                   ? payload.waitlistCount
@@ -962,6 +1104,7 @@ function useNotificationStream({
             mutation: "event_stats_changed",
             eventId: payload.eventId,
             confirmedCount: payload.confirmedCount,
+            attendedCount: payload.attendedCount,
             waitlistCount: payload.waitlistCount,
           })
           return {
@@ -983,6 +1126,10 @@ function useNotificationStream({
                 typeof payload.confirmedCount === "number"
                   ? payload.confirmedCount
                   : existingEvent.confirmedCount,
+              attendedCount:
+                typeof payload.attendedCount === "number"
+                  ? payload.attendedCount
+                  : existingEvent.attendedCount,
               waitlistCount:
                 typeof payload.waitlistCount === "number"
                   ? payload.waitlistCount
@@ -1009,7 +1156,7 @@ function useNotificationStream({
       debugStreamEvent(event)
 
       try {
-        const payload = normalizeEvent(JSON.parse((event as MessageEvent<string>).data) as Record<string, unknown>)
+        const payload = normalizeEvent(JSON.parse((event as MessageEvent<string>).data) as EventApiResponse)
         if (!payload.id) return
 
         if (event.type === "EVENT_PUBLISHED" && auth.user?.role === "Student") {
@@ -1137,6 +1284,21 @@ export function confirmedCount(state: DBState, eventId: string): number {
   ).length
 }
 
+export function attendedCount(state: DBState, eventId: string): number {
+  const aggregateCount = state.events.find((event) => event.id === eventId)?.attendedCount
+  if (typeof aggregateCount === "number") {
+    return aggregateCount
+  }
+
+  return state.registrations.filter(
+    (registration) => registration.eventId === eventId && registration.status === "ATTENDED",
+  ).length
+}
+
+export function occupiedCount(state: DBState, eventId: string): number {
+  return confirmedCount(state, eventId) + attendedCount(state, eventId)
+}
+
 export function waitlistCount(state: DBState, eventId: string): number {
   const aggregateCount = state.events.find((event) => event.id === eventId)?.waitlistCount
   if (typeof aggregateCount === "number") {
@@ -1166,6 +1328,16 @@ export function confirmedFor(state: DBState, eventId: string): Registration[] {
     .sort((a, b) => a.registeredAt.localeCompare(b.registeredAt))
 }
 
+export function checkInRosterFor(state: DBState, eventId: string): Registration[] {
+  return state.registrations
+    .filter(
+      (registration) =>
+        registration.eventId === eventId &&
+        (registration.status === "CONFIRMED" || registration.status === "ATTENDED"),
+    )
+    .sort((a, b) => a.registeredAt.localeCompare(b.registeredAt))
+}
+
 export function activeRegistration(
   state: DBState,
   eventId: string,
@@ -1191,21 +1363,47 @@ function resolvePostAuthRoute(role?: string | null) {
   return role === "Student" ? "/dashboard/browse" : "/dashboard/manage"
 }
 
+function authStateFromCallbackUrl(callbackUrl: string): AuthState | null {
+  try {
+    const url = new URL(callbackUrl)
+    const token = url.searchParams.get("token")
+    const refreshToken = url.searchParams.get("refreshToken")
+    if (!token || !refreshToken) {
+      return null
+    }
+
+    return {
+      token,
+      refreshToken,
+      expiresAtUtc: decodeJwtExpiresAt(token),
+      user: decodeJwtUser(token),
+    }
+  } catch {
+    return null
+  }
+}
+
 function normalizeAppRoute(route: string) {
   if (!route) {
     return "/"
   }
 
-  const [pathname, search = ""] = route.split("?")
+  const [pathWithSearch = "/", hash = ""] = route.split("#")
+  const [pathname, search = ""] = pathWithSearch.split("?")
+  const normalizedHash = hash ? `#${hash}` : ""
   if (!pathname || pathname === "/") {
-    return search ? `/?${search}` : "/"
+    return search ? `/?${search}${normalizedHash}` : `/${normalizedHash}`
   }
 
   if (pathname.endsWith("/") || pathname.includes(".")) {
-    return search ? `${pathname}?${search}` : pathname
+    return search ? `${pathname}?${search}${normalizedHash}` : `${pathname}${normalizedHash}`
   }
 
-  return search ? `${pathname}/?${search}` : `${pathname}/`
+  return search ? `${pathname}/?${search}${normalizedHash}` : `${pathname}/${normalizedHash}`
+}
+
+function getCurrentRoute() {
+  return normalizeAppRoute(`${window.location.pathname}${window.location.search}${window.location.hash}`)
 }
 
 function upsertUser(users: User[], user: User) {
@@ -1472,6 +1670,34 @@ function normalizeStreamNotification(entry: Record<string, unknown>): Notificati
 
 function scalar(value: unknown) {
   return typeof value === "string" ? value : ""
+}
+
+function mapRegistrationStatusFromNotification(
+  status: unknown,
+  notificationType: NotificationMessage["type"],
+): Registration["status"] {
+  if (status === 1 || status === "1" || status === "CONFIRMED" || status === "Confirmed") return "CONFIRMED"
+  if (status === 2 || status === "2" || status === "WAITLISTED" || status === "Waitlisted") return "WAITLISTED"
+  if (status === 3 || status === "3" || status === "CANCELLED" || status === "Cancelled") return "CANCELLED"
+  if (status === 4 || status === "4" || status === "ATTENDED" || status === "Attended") return "ATTENDED"
+
+  if (notificationType === "RegistrationWaitlisted" || notificationType === "WaitlistPositionChanged") {
+    return "WAITLISTED"
+  }
+
+  if (notificationType === "RegistrationDemotedToWaitlist") {
+    return "WAITLISTED"
+  }
+
+  if (notificationType === "RegistrationAttended") {
+    return "ATTENDED"
+  }
+
+  if (notificationType === "RegistrationCancelled") {
+    return "CANCELLED"
+  }
+
+  return "CONFIRMED"
 }
 
 async function toAuthError(response: Response, fallback: string) {
